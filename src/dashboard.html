@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChaosLab</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101018; color: #ececf4; }
+  * { box-sizing: border-box; }
+  body { margin: auto; max-width: 1120px; padding: clamp(16px, 4vw, 48px); }
+  header { margin-bottom: 28px; }
+  h1 { font-size: clamp(2.5rem, 7vw, 4.5rem); margin: 0; letter-spacing: -.07em; }
+  h2 { font-size: 1.15rem; margin-top: 0; }
+  p { color: #b9b9cf; line-height: 1.5; }
+  section { background: #181822; border: 1px solid #303042; border-radius: 14px; padding: 20px; margin-bottom: 16px; }
+  .topology, form { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+  .topology { align-items: center; }
+  .service { padding: 10px 16px; border: 1px solid #514576; border-radius: 8px; }
+  label { display: grid; gap: 6px; color: #c6c6da; }
+  select, button { padding: 9px 12px; background: #232336; color: inherit; border: 1px solid #494963; border-radius: 7px; font: inherit; }
+  button { background: #6750bd; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: wait; }
+  a { color: #c9b9ff; }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  th, td { padding: 10px; border-bottom: 1px solid #303042; white-space: nowrap; }
+  .scroll { overflow-x: auto; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; color: #c6c6da; }
+  .success { color: #83e8bd; }
+  .failure { color: #ffaeaa; }
+</style>
+<header>
+  <h1>ChaosLab</h1>
+  <p>Compare rule-based and LLM-guided recovery under controlled failures.</p>
+</header>
+<main>
+  <section>
+    <h2>Checkout service path</h2>
+    <div class="topology"><span class="service">Gateway</span> → <span class="service">Orders</span> → <span class="service">Mock payments</span></div>
+  </section>
+  <section>
+    <h2>Start a sandbox run</h2>
+    <form id="run">
+      <label>Fault<select name="scenario"><option value="unavailability">Orders unavailable</option><option value="latency">Artificial latency</option><option value="database">Database connectivity</option></select></label>
+      <label>Recovery<select name="mode"><option value="deterministic">Deterministic</option><option value="ai">Local model</option><option value="experiment">Flagsmith A/B</option></select></label>
+      <button type="submit">Start run</button>
+      <button type="button" id="stop" disabled>Stop run</button>
+    </form>
+    <p id="status" role="status"></p>
+    <pre id="live" hidden></pre>
+  </section>
+  <section>
+    <h2>Flagsmith experiment results</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Strategy</th><th>Runs</th><th>Successes</th><th>Mean capped time</th><th>P95 capped time</th></tr></thead>
+      <tbody id="summary"></tbody>
+    </table></div>
+  </section>
+  <section>
+    <h2>Run history</h2>
+    <a id="export" download="chaoslab-runs.json">Download run data</a>
+    <p><label>Incident timeline<select id="history"></select></label></p>
+    <pre id="timeline"></pre>
+  </section>
+</main>
+<script>
+  const form = document.querySelector('#run');
+  const status = document.querySelector('#status');
+  const history = document.querySelector('#history');
+  const summary = document.querySelector('#summary');
+  const timeline = document.querySelector('#timeline');
+  const download = document.querySelector('#export');
+  const button = form.querySelector('button');
+  const stop = document.querySelector('#stop');
+  const live = document.querySelector('#live');
+  let runs = [];
+  let signature;
+  let fetchError;
+  const time = value => value == null ? '—' : Math.round(value) + ' ms';
+  const renderTimeline = () => {
+    const selected = runs.find(run => run.runId === history.value);
+    timeline.textContent = selected
+      ? selected.events.map(({timestamp, event, ...detail}) =>
+        timestamp.slice(11, 23) + '  ' + event + '  ' + JSON.stringify(detail)).join('\n')
+      : 'No recorded runs.';
+  };
+  history.addEventListener('change', renderTimeline);
+  async function refresh() {
+    try {
+      const response = await fetch('/api/runs');
+      if (!response.ok) throw new Error('Unable to load run history');
+      const state = await response.json();
+      button.disabled = state.running;
+      stop.disabled = !state.running;
+      live.hidden = !state.running;
+      live.textContent = state.liveEvents.map(entry => entry.event + '  ' + JSON.stringify(entry)).join('\n');
+      status.textContent = state.running ? 'Run in progress…' : (fetchError || state.lastFailure || 'Ready');
+      const nextSignature = state.runs.map(run => run.runId).join(',');
+      if (signature === nextSignature) return;
+      signature = nextSignature;
+      runs = state.runs;
+      const previous = history.value;
+      history.replaceChildren(...runs.map(run => new Option(
+        run.scenario + ' · ' + (run.strategy || run.mode) + ' · ' +
+        (run.success ? time(run.recoveryMs) : 'unsuccessful'), run.runId)));
+      if (runs.some(run => run.runId === previous)) history.value = previous;
+      summary.replaceChildren(...state.summary.map(group => {
+        const row = document.createElement('tr');
+        for (const value of [group.strategy, group.runs, group.successes, time(group.meanMs), time(group.p95Ms)]) {
+          row.insertCell().textContent = value;
+        }
+        return row;
+      }));
+      if (download.href) URL.revokeObjectURL(download.href);
+      download.href = URL.createObjectURL(new Blob([JSON.stringify(runs, null, 2)], { type: 'application/json' }));
+      renderTimeline();
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    button.disabled = true;
+    fetchError = null;
+    try {
+      const response = await fetch('/api/runs?' + new URLSearchParams(new FormData(form)), { method: 'POST' });
+      if (!response.ok) fetchError = (await response.json()).error;
+    } catch {
+      fetchError = 'Unable to start the run';
+    }
+    await refresh();
+  });
+  stop.addEventListener('click', async () => {
+    await fetch('/api/stop', { method: 'POST' });
+    await refresh();
+  });
+  awaitRefresh();
+  async function awaitRefresh() {
+    await refresh();
+    setTimeout(awaitRefresh, 800);
+  }
+</script>
+</html>
